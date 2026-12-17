@@ -16,6 +16,7 @@ import { library } from "@/lib/library";
 import { MAX_QUESTION_LENGTH, PLAN_TIMEOUT_MS, SCENE_TIMEOUT_MS } from "@/lib/limits";
 import { readProgramStream } from "@/lib/program-stream";
 import { hasConnectedSliders, hasValidInitialModels, prepareExperiment } from "@/lib/program-validation";
+import { readGenerationFailure } from "@/lib/generation-failure";
 
 const transport = new DefaultChatTransport();
 const parser = createParser(library.toJSONSchema(), library.root);
@@ -90,7 +91,7 @@ export default function Workspace({ shareToken }: { shareToken?: string }) {
   const [pending, setPending] = useState(false);
   const [pendingQuestion, setPendingQuestion] = useState("");
   const [message, setMessage] = useState("");
-  const [failure, setFailure] = useState<{ question: string; message: string }>();
+  const [failure, setFailure] = useState<{ question: string; message: string; diagnosticId?: string }>();
   const [invalidResult, setInvalidResult] = useState<string>();
   const snapshot = useSyncExternalStore(subscribeHistory, browserHistory, emptySnapshot);
   const history = useMemo(() => readHistory(snapshot), [snapshot]);
@@ -220,6 +221,11 @@ export default function Workspace({ shareToken }: { shareToken?: string }) {
       else if (persistence?.reused) setMessage("Opened a reviewed explanation from the library.");
     } catch (error) {
       if (active.current !== controller) return;
+      const observed = APICallError.isInstance(error) ? readGenerationFailure(error.responseBody) : null;
+      if (observed) {
+        setFailure({ question: text, ...observed });
+        return;
+      }
       const status = APICallError.isInstance(error) ? error.statusCode : undefined;
       if (status === 503) fail("Live generation is not available right now. Please try again later.");
       else if (status === 422) fail("The generated scene did not pass the technical checks. No substitute answer is shown.");
@@ -412,6 +418,12 @@ export default function Workspace({ shareToken }: { shareToken?: string }) {
           <h2 id="generation-error-title">We couldn&apos;t build this explanation.</h2>
           <p className="failed-question">{failure.question}</p>
           <p>{failure.message}</p>
+          {failure.diagnosticId && <p className="diagnostic-reference">Error reference: <code>{failure.diagnosticId}</code>
+            <button type="button" onClick={async () => {
+              try { await navigator.clipboard.writeText(failure.diagnosticId!); setMessage("Error reference copied."); }
+              catch { setMessage(`Error reference: ${failure.diagnosticId}`); }
+            }}>Copy error reference</button>
+          </p>}
           <div className="error-actions">
             <button className="primary" type="button" onClick={() => void explore(failure.question)}>Try again</button>
             {current && <button type="button" onClick={() => {

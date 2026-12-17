@@ -26,7 +26,7 @@ scientific accuracy. Check important conclusions against independent sources.
 ## Quick Start
 
 You need **Node.js 22.22+** (an up-to-date release in the Node.js 22 LTS line),
-npm, and access to OpenRouter to generate new explanations.
+npm, and access to an OpenAI-compatible Chat Completions API to generate new explanations.
 
 ```sh
 git clone https://github.com/tusk-sm/explain-anything.git
@@ -38,14 +38,16 @@ cp .env.example .env.local
 Set the following values in `.env.local`:
 
 ```dotenv
-OPENROUTER_API_KEY=your_openrouter_api_key
-OPENROUTER_MODEL=provider/model-id
+LLM_BASE_URL=https://openrouter.ai/api/v1
+LLM_API_KEY=your_provider_api_key
+LLM_MODEL=provider/model-id
 OPENUI_GENERATION_MODE=planned
 ```
 
-Replace `provider/model-id` with your chosen model's identifier on OpenRouter.
+Replace the base URL, key, and model with values for your provider. The example
+uses OpenRouter; another compatible API or a self-hosted service can be used.
 Pricing and availability depend on the model and provider. Submitting a question,
-including a starter or follow-up question, may use your OpenRouter balance.
+including a starter or follow-up question, may incur provider charges.
 
 ```sh
 npm run dev
@@ -63,13 +65,31 @@ Keep all values server-side in `.env.local`. Do not use `NEXT_PUBLIC_*` for keys
 
 | Variable | Purpose |
 | --- | --- |
-| `OPENROUTER_API_KEY` | OpenRouter API key for generating new explanations. |
-| `OPENROUTER_MODEL` | Model identifier. The same model is used for planning and scene generation. |
+| `LLM_BASE_URL` | OpenAI-compatible API base URL, e.g. `https://openrouter.ai/api/v1`. The client appends `/chat/completions`. |
+| `LLM_API_KEY` | API key for that endpoint. For a local service without auth, use a placeholder such as `local`. |
+| `LLM_MODEL` | Provider model identifier. The same model is used for planning and scene generation. |
 | `OPENUI_GENERATION_MODE` | Defaults to `planned`: plan the experiment, then build the scene. Use `direct` to generate OpenUI without a planning step. |
-| `OPENROUTER_RENDER_REASONING` | Optional: `low` enables reasoning during scene generation. Disabled by default; reasoning uses the shared output token budget. |
+| `LLM_RENDER_REASONING` | Optional, OpenRouter only: `none` (default) or `low` for scenes; planning uses `low`. Other endpoints receive no OpenRouter-specific fields and use their provider defaults. |
 | `SUPABASE_URL` | Optional: your Supabase project URL. |
 | `SUPABASE_PUBLISHABLE_KEY` | Supabase key. Set this together with the URL to enable cloud features. |
 | `DATABASE_URL` | Session pooler connection string for migrations. Not needed by the web runtime. |
+
+Set all three `LLM_*` connection variables together. A partial generic configuration
+is rejected; credentials from different providers are never combined. HTTP URLs
+are supported for local/self-hosted APIs. URLs containing credentials, query
+parameters, fragments, or the complete `/chat/completions` method are rejected.
+
+Existing `OPENROUTER_API_KEY` and `OPENROUTER_MODEL` configurations continue to
+work when all three generic variables are absent or empty. The old optional
+`OPENROUTER_RENDER_REASONING` setting also remains a fallback. To migrate, set
+`LLM_BASE_URL`, `LLM_API_KEY`, and `LLM_MODEL` together, then restart the server.
+Do not leave a generic base URL from `.env.example` alongside only legacy keys.
+
+The supported protocol is OpenAI Chat Completions, including SSE streaming.
+Native Anthropic Messages and OpenAI Responses endpoints require a separate
+adapter. API compatibility does not guarantee that a model can produce valid
+OpenUI Lang; every answer still passes the same registered-component validation.
+Provider-specific cloud UI formats are not automatically interchangeable.
 
 To enable cloud history and accounts:
 

@@ -5,6 +5,7 @@
   "license": "MIT",
   "type": "module",
   "scripts": {
+    "diagnostics": "node scripts/diagnostics.mjs",
     "db:migrate": "node scripts/migrate.mjs",
     "generate:apiKey": "openui generate-api-key",
     "generate": "openui generate src/lib/library.tsx --spec --out src/generated/spec.json",

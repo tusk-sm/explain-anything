@@ -1,13 +1,16 @@
-import { createOpenAI } from "@ai-sdk/openai";
 import { createUIMessageStream, createUIMessageStreamResponse } from "ai";
 import { z } from "zod";
 import { generateExperiment } from "@/lib/generate-experiment";
 import { configuredGenerationMode } from "@/lib/generation-mode";
-import { MAX_QUESTION_LENGTH } from "@/lib/limits";
+import { MAX_QUESTION_LENGTH, PLAN_TIMEOUT_MS, SCENE_TIMEOUT_MS, PLAN_MAX_OUTPUT_TOKENS, SCENE_MAX_OUTPUT_TOKENS } from "@/lib/limits";
 import { cloudConfigured, supabaseServer } from "@/lib/supabase-server";
 import { storeScene } from "@/lib/cloud-store";
 import { promptLibrary, validateSavedScene, serverParser } from "@/lib/server-scene";
 import { questionKey } from "@/lib/cloud-schema";
+import { newDiagnosticId, reportKind, saveFailureReport } from "@/lib/diagnostic-store";
+import { GenerationAbortedError, safeGenerationError } from "@/lib/generation-diagnostics";
+import { MAX_PROGRAM_BYTES } from "@/lib/program-stream";
+import { createLLM, effectiveReasoning, resolveLLMConfig, type LLMConfig } from "@/lib/llm-client";
 
 const requestSchema = z.object({
   reuseOnly: z.boolean().default(false),
@@ -24,6 +27,7 @@ const requestSchema = z.object({
 export const runtime = "nodejs";
 
 export async function POST(request: Request) {
+  const started = Date.now();
   if (!request.body || request.headers.get("content-type")?.split(";")[0] !== "application/json") {
     return Response.json({ error: "Expected a JSON request." }, { status: 415 });
   }
@@ -50,9 +54,31 @@ export async function POST(request: Request) {
   }
 
   const question = result.data.messages[0].parts[0].text;
+  const requestId = newDiagnosticId();
+  let llm: LLMConfig | null = null;
+  let configurationError: string | undefined;
+  try { llm = resolveLLMConfig(); }
+  catch (error) { configurationError = error instanceof Error ? error.message : "Invalid LLM configuration."; }
+  const model = llm?.model;
+  async function failed(evaluation: unknown, status = 422) {
+    const diagnosticId = newDiagnosticId();
+    const failureKind = reportKind(evaluation);
+    const stored = await saveFailureReport({ id: diagnosticId, requestId, question, model: model ?? "unconfigured",
+      mode: process.env.OPENUI_GENERATION_MODE?.trim() || "planned", registry: promptLibrary.id,
+      reasoning: effectiveReasoning(llm), endpoint: llm?.baseURL,
+      kind: failureKind, elapsedMs: Date.now() - started, evaluation,
+      limits: { planMs: PLAN_TIMEOUT_MS, sceneMs: SCENE_TIMEOUT_MS, planTokens: PLAN_MAX_OUTPUT_TOKENS,
+        sceneTokens: SCENE_MAX_OUTPUT_TOKENS, programBytes: MAX_PROGRAM_BYTES },
+    });
+    console.warn("Generation failed", { diagnosticId, requestId, kind: failureKind, stored });
+    return Response.json({ error: "The explanation could not be completed.", code: "experiment_failed", diagnosticId, failureKind,
+      ...(process.env.NODE_ENV === "development" && request.headers.get("x-experiment-evaluation") === "1" && { evaluation }) },
+    { status, headers: { "Cache-Control": "no-store", "X-Request-Id": requestId } });
+  }
+  const setupFailure = (message: string) => ({ attempts: [{ stage: "scene", source: "", failure: message, kind: "internal" }], metrics: [] });
   let mode;
   try { mode = configuredGenerationMode(process.env.OPENUI_GENERATION_MODE); }
-  catch { return Response.json({ error: "Invalid OPENUI_GENERATION_MODE: use planned or direct." }, { status: 503 }); }
+  catch { return failed(setupFailure("Invalid OPENUI_GENERATION_MODE: use planned or direct."), 503); }
   const id = result.data.messages[0].id ?? crypto.randomUUID();
   const client = cloudConfigured() ? await supabaseServer() : null;
   let reused: ReturnType<typeof validateSavedScene> = null;
@@ -64,36 +90,24 @@ export async function POST(request: Request) {
     } catch { /* Storage outages must not prevent a new explanation. */ }
   }
   if (result.data.reuseOnly && !reused) return Response.json({ error: "No reviewed explanation is available for this question.", code: "not_in_library" }, { status: 404 });
-  const apiKey = process.env.OPENROUTER_API_KEY?.trim();
-  const model = process.env.OPENROUTER_MODEL?.trim();
-  if ((!apiKey || !model) && !reused) {
-    return Response.json({ error: "Live generation is not configured." }, { status: 503 });
+  if (!llm && !reused) {
+    return failed(setupFailure(configurationError ?? "Set LLM_BASE_URL, LLM_API_KEY and LLM_MODEL to enable generation."), 503);
   }
-
-  const openrouter = createOpenAI({
-    baseURL: "https://openrouter.ai/api/v1",
-    apiKey: apiKey ?? "unused-for-reviewed-scene",
-    fetch: (url, init) => {
-      const body = JSON.parse(String(init?.body));
-      const effort = body.stream && process.env.OPENROUTER_RENDER_REASONING !== "low" ? "none" : "low";
-      return fetch(url, {
-        ...init,
-        body: JSON.stringify({ ...body, reasoning: { effort, exclude: true } }),
-      });
-    },
-  });
   const evaluation = process.env.NODE_ENV === "development" && request.headers.get("x-experiment-evaluation") === "1";
-  const resultExperiment = reused ? {
+  let resultExperiment;
+  try {
+    resultExperiment = reused ? {
     program: reused.program, contract: reused.contract!, followUps: reused.followUps,
     evaluation: undefined,
-  } : await generateExperiment(question, openrouter.chat(model!), request.signal, mode);
+    } : await generateExperiment(question, createLLM(llm!), request.signal, mode);
+  } catch (error) {
+    const evaluation = error instanceof GenerationAbortedError ? error.evaluation : {
+      attempts: [{ stage: "scene", source: "", failure: "Unexpected generation failure", kind: request.signal.aborted ? "cancelled" : "internal", error: safeGenerationError(error) }], metrics: [],
+    };
+    return failed(evaluation, request.signal.aborted ? 499 : 500);
+  }
   if ("failure" in resultExperiment) {
-    if (process.env.NODE_ENV === "development")
-      console.info("Experiment generation failed", { failures: resultExperiment.evaluation.failures });
-    return Response.json({
-      error: resultExperiment.failure, code: "experiment_failed",
-      ...(evaluation && { evaluation: resultExperiment.evaluation }),
-    }, { status: 422 });
+    return failed(resultExperiment.evaluation);
   }
   let saved = false;
   if (client) {
@@ -104,7 +118,7 @@ export async function POST(request: Request) {
         await storeScene(client, { id, title: typeof title === "string" ? title.slice(0, 100) : question.slice(0, 100),
           question, program: resultExperiment.program, registry: promptLibrary.id, contract: resultExperiment.contract,
           followUps: resultExperiment.followUps }, {
-          model, plan: "plan" in resultExperiment ? resultExperiment.plan : null,
+          model, endpoint: llm?.baseURL, plan: "plan" in resultExperiment ? resultExperiment.plan : null,
           generationMode: mode, reusedFrom: reused?.id ?? null,
         });
         saved = true;

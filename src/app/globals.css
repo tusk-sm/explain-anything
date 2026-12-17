@@ -334,6 +334,9 @@ small, figcaption { font-size: 0.875rem; color: var(--ea-muted); }
 .account-switch { border: none; padding-inline: 0; margin-top: 12px; font-size: .875rem; text-decoration: underline; }
 .share-link { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 8px; margin-bottom: 16px; }
 .share-link label { grid-column: 1 / -1; font-size: .875rem; }
+.diagnostic-reference { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; color: var(--ea-muted); font-size: .8125rem; }
+.diagnostic-reference code { overflow-wrap: anywhere; font-family: var(--ea-mono); }
+.diagnostic-reference button { font-size: .8125rem; }
 .saved-explorations li { flex-wrap: wrap; }
 .saved-explorations li button:first-child { flex-basis: 50%; }
 @media (max-width: 600px) {

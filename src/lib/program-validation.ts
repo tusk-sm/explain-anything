@@ -109,7 +109,7 @@ export function hasConnectedSliders(result: ParseResult): boolean {
   });
 }
 
-function modelEvaluator(result: ParseResult, library: Library) {
+function modelEvaluator(result: ParseResult, library: Library, diagnostics?: string[]) {
   const schema = library.toJSONSchema();
   const functions = Object.fromEntries(Object.entries(schema.functions ?? {}).flatMap(([name, def]) => {
     const model = library.functions?.[name];
@@ -125,20 +125,35 @@ function modelEvaluator(result: ParseResult, library: Library) {
       const blocks = root?.props.blocks;
       const valid = root && errors.length === 0 && (!Array.isArray(blocks) || blocks.every((block) => {
         if (!isElementNode(block)) return false;
-        if (block.typeName === "StepScene") return stepSceneProps.safeParse(block.props).success;
+        if (block.typeName === "StepScene") {
+          const parsed = stepSceneProps.safeParse(block.props);
+          if (!parsed.success) diagnostics?.push(...parsed.error.issues.slice(0, 10).map((issue) => `StepScene.${issue.path.join(".")}: ${issue.message}`));
+          return parsed.success;
+        }
         if (block.typeName !== "LiveScene") return true;
         const parsedObjects = liveObjects.safeParse(block.props.objects);
-        if (!parsedObjects.success || !liveTiming.safeParse(block.props).success) return false;
+        const timing = liveTiming.safeParse(block.props);
+        if (!parsedObjects.success || !timing.success) {
+          if (!parsedObjects.success) diagnostics?.push(...parsedObjects.error.issues.slice(0, 10).map((issue) => `LiveScene.objects.${issue.path.join(".")}: ${issue.message}`));
+          if (!timing.success) diagnostics?.push(...timing.error.issues.slice(0, 10).map((issue) => `LiveScene.${issue.path.join(".")}: ${issue.message}`));
+          return false;
+        }
         const numeric = { ...result.stateDeclarations, ...state };
         return parsedObjects.data.every((object) => {
           const targets = ["dragX", "dragY", "click"]
             .map((key) => (key in object ? (object as Record<string, unknown>)[key] : undefined))
             .filter((target): target is string => typeof target === "string");
-          return targets.every((target) => Number.isFinite(numeric[target]));
+          return targets.every((target) => {
+            const valid = Number.isFinite(numeric[target]);
+            if (!valid) diagnostics?.push(`LiveScene action references undeclared or non-numeric state ${target}`);
+            return valid;
+          });
         });
       }));
+      diagnostics?.push(...errors.slice(0, 10).map((error) => `${error.code}: ${error.message}`));
       return valid ? root : null;
-    } catch {
+    } catch (error) {
+      diagnostics?.push(error instanceof Error ? error.message : "Model evaluation failed");
       return null;
     }
   };
@@ -480,22 +495,30 @@ export function prepareExperiment(program: string, parser: Parser, library: Libr
     && !result.meta.incomplete && !result.meta.unresolved.length && !result.meta.errors.some((error) => error.severity !== "warning")
     && !result.queryStatements.length && !result.mutationStatements.length;
 
+  const details: string[] = [];
+  const structureDetails = (result: ParseResult) => [
+    ...result.meta.errors.filter((error) => error.severity !== "warning").slice(0, 10).map((error) => `${error.code}: ${error.message}`),
+    ...(result.meta.unresolved.length ? [`Unresolved references: ${JSON.stringify(result.meta.unresolved).slice(0, 2000)}`] : []),
+    ...(result.meta.incomplete ? ["The parser reports an incomplete program"] : []),
+    ...(result.root?.typeName !== library.root ? [`Expected root ${library.root}, received ${result.root?.typeName ?? "none"}`] : []),
+    ...(result.queryStatements.length || result.mutationStatements.length ? ["Queries and mutations are not permitted"] : []),
+  ];
   try {
     let rendered = parser.parse(parseMessage(program).content);
-    if (!validStructure(rendered)) return { failure: "invalid or incomplete OpenUI program" } as const;
+    if (!validStructure(rendered)) return { failure: "invalid or incomplete OpenUI program", details: structureDetails(rendered) } as const;
     if (!hasConnectedSliders(rendered)) {
       const stripped = withoutDeadControls(rendered, library);
-      if (!stripped) return { failure: "invalid control or binding" } as const;
+      if (!stripped) return { failure: "invalid control or binding", details: ["Controls must reference declared numeric state, use valid bounds, and affect the scene"] } as const;
       rendered = parser.parse(stripped);
       if (!validStructure(rendered) || !hasConnectedSliders(rendered))
-        return { failure: "invalid control or binding" } as const;
+        return { failure: "invalid control or binding", details: structureDetails(rendered) } as const;
       program = stripped;
     }
-    if (!hasValidInitialModels(rendered, library)) return { failure: "invalid starting calculation" } as const;
+    if (!modelEvaluator(rendered, library, details)()) return { failure: "invalid starting calculation", details: details.slice(0, 30) } as const;
     const failure = contract && checkExperiment(rendered, library, contract);
-    if (failure) return { failure } as const;
+    if (failure) return { failure, details: [failure] } as const;
     return { program, rendered };
-  } catch {
-    return { failure: "invalid OpenUI program" } as const;
+  } catch (error) {
+    return { failure: "invalid OpenUI program", details: [error instanceof Error ? error.message.slice(0, 2000) : "Parser exception"] } as const;
   }
 }
